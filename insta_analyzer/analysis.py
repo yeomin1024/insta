@@ -1,3 +1,4 @@
+# VERSION: v1.2.0 — 2026-11-28 — 경쟁 계정 분석: 조회수(view_count) 지수 + 참여 지수 두 목표, 포맷별·커버리지 표
 # VERSION: v1.0.0 — 2026-10-15 — 최초 릴리스: 요인 검정·시간대·해시태그·주제 쿼드런트·빈도·바이럴 분석
 """
 통계 분석 엔진.
@@ -16,6 +17,7 @@
 """
 from __future__ import annotations
 
+import logging
 import warnings
 import zlib
 from contextlib import contextmanager
@@ -28,7 +30,7 @@ import pandas as pd
 from insta_analyzer import stats as st
 from insta_analyzer import text as tx
 from insta_analyzer.config import Config
-from insta_analyzer.features import EXPOSURE_LABELS_KR, bin_orders
+from insta_analyzer.features import EXPOSURE_LABELS_KR, add_engagement_index, bin_orders
 from insta_analyzer.images import IMAGE_FEATURES, IMAGE_LABELS_KR
 from insta_analyzer.logging_setup import STAGE_ANALYZE, get_logger, log_event, timed_stage
 from insta_analyzer.schema import FORMAT_LABELS_KR
@@ -53,6 +55,9 @@ OBJECTIVES = [
     Objective("saves", "log2_save_rate", "저장율", "도달 대비 저장 비율(배수)"),
 ]
 OBJECTIVE_BY_KEY = {o.key: o for o in OBJECTIVES}
+# 경쟁 계정 전용 보조 목표(내 계정 분석의 목표 목록에는 넣지 않는다 → 내 계정 결과 불변)
+ENGAGEMENT_OBJECTIVE = Objective("engagement", "log2_eng", "참여(좋아요+댓글)", "평소 대비 좋아요+댓글 배수")
+COMPETITOR_FACTORS = ["format", "hour_bucket", "hashtag_bin", "caption_len_bin"] + tx.HOOK_FLAGS + tx.CTA_FLAGS
 
 # (컬럼, 한국어 이름, 비교 모집단 필터)
 CATEGORICAL_FACTORS: list[tuple[str, str, str | None]] = [
@@ -512,9 +517,10 @@ def _add_rate_objectives(df: pd.DataFrame) -> pd.DataFrame:
     return out
 
 
-def available_objectives(df: pd.DataFrame, cfg: Config) -> list[Objective]:
+def available_objectives(df: pd.DataFrame, cfg: Config,
+                         candidates: list[Objective] | None = None) -> list[Objective]:
     need = cfg.analysis.min_group_size * 4
-    objs = [o for o in OBJECTIVES if o.column in df and df[o.column].notna().sum() >= need]
+    objs = [o for o in (candidates or OBJECTIVES) if o.column in df and df[o.column].notna().sum() >= need]
     return objs
 
 
@@ -615,40 +621,123 @@ def run_analysis(features: pd.DataFrame, cfg: Config, account: dict | None = Non
 # 경쟁 계정 벤치마크
 # ----------------------------------------------------------------------------------------
 def analyze_competitors(comp_features: pd.DataFrame, accounts: list[dict], cfg: Config) -> dict[str, Any]:
-    """경쟁 계정: 공개 지표(좋아요+댓글)를 각 계정 자체 기준선으로 정규화해 풀링 분석."""
+    """경쟁(다른) 계정: 공개 지표를 각 계정 자체 기준선(과거 전용)으로 정규화해 풀링 분석.
+
+    목표 지표
+      views      : 조회수(view_count) 지수 log2_perf — comp_features가 exposure_source='views'로 만들어졌을 때만.
+                   조회수가 없는 게시물은 이 목표에서만 빠진다.
+      engagement : 좋아요+댓글 지수 log2_eng — 좋아요/댓글이 있는 모든 게시물.
+    계정 규모가 달라도 '그 계정의 평소 대비 배수'끼리 비교하므로 큰 계정이 결과를 지배하지 않는다."""
     with quiet_all_nan():
         return _analyze_competitors(comp_features, accounts, cfg)
 
 
-def _analyze_competitors(comp_features: pd.DataFrame, accounts: list[dict], cfg: Config) -> dict[str, Any]:
-    df = comp_features[comp_features["is_mature"] & comp_features["log2_perf"].notna()].reset_index(drop=True)
-    if df.empty:
-        return {}
+def _share_notna(s: pd.Series) -> float:
+    return round(float(s.notna().mean()), 3) if len(s) else 0.0
+
+
+def _competitor_accounts(feats: pd.DataFrame, accounts: list[dict]) -> pd.DataFrame:
+    """계정 비교표. 중앙값은 '성숙(집계 완료)' 게시물로만 계산 — 막 올린 게시물의 덜 쌓인 조회수가 끌어내리지 않게."""
     followers = {a.get("username"): a.get("followers_count") for a in accounts}
     rows = []
-    for acc, g in comp_features.groupby("account"):
+    for acc, g in feats.groupby("account"):
+        gm = g[g["is_mature"]]
         span_w = max((g["timestamp"].max() - g["timestamp"].min()).days / 7.0, 1.0)
         fol = followers.get(acc)
-        eng = g["likes"].fillna(0) + g["comments"].fillna(0)
+        fol = float(fol) if fol else np.nan
+        med_views = float(gm["views"].median()) if gm["views"].notna().any() else np.nan
+        med_eng = float(gm["engagement"].median()) if gm["engagement"].notna().any() else np.nan
+        per_view = (gm["engagement"] / gm["views"].where(gm["views"] > 0)).dropna()
         fmt_mix = g["format"].value_counts(normalize=True)
         rows.append({
-            "account": acc, "followers": fol, "posts": len(g), "posts_per_week": len(g) / span_w,
-            "median_engagement": float(eng.median()),
-            "engagement_per_follower": float(eng.median() / fol) if fol else np.nan,
+            "account": acc, "followers": fol, "posts": len(g), "posts_mature": len(gm),
+            "posts_per_week": len(g) / span_w,
+            "median_views": med_views, "views_per_follower": med_views / fol if fol == fol else np.nan,
+            "views_coverage": _share_notna(g["views"]),
+            "median_engagement": med_eng, "engagement_per_follower": med_eng / fol if fol == fol else np.nan,
+            "engagement_per_view": float(per_view.median()) if len(per_view) else np.nan,
             "reel_share": float(fmt_mix.get("reel", 0.0)), "carousel_share": float(fmt_mix.get("carousel", 0.0)),
             "median_hashtags": float(g["n_hashtags"].median()),
             "top_hour": g["hour_bucket"].mode().iat[0] if len(g) else "-",
         })
-    acc_table = pd.DataFrame(rows).sort_values("followers", ascending=False)
-    view_obj = [OBJECTIVE_BY_KEY["views"]]
-    tests = factor_tests(df, cfg, view_obj, topic_col=None)
-    tests = tests[tests["factor"].isin(["format", "hour_bucket", "hashtag_bin", "caption_len_bin"] + tx.HOOK_FLAGS
-                                       + tx.CTA_FLAGS)] if len(tests) else tests
-    tags = term_table(df, cfg, "hashtags", view_obj)
-    top_posts = (df.sort_values("log2_perf", ascending=False).groupby("account").head(3)
-                 [["account", "local_time", "format", "hook", "perf_index", "likes", "comments", "permalink"]]
-                 .reset_index(drop=True))
+    return pd.DataFrame(rows).sort_values("followers", ascending=False, na_position="last").reset_index(drop=True)
+
+
+def _competitor_formats(df: pd.DataFrame, objs: list[Objective]) -> pd.DataFrame:
+    """포맷별 표본 수·평소 대비 지수(중앙값). 원값 중앙 조회수는 계정 규모가 섞인 참고치."""
+    rows = []
+    for fmt, g in df.groupby("format"):
+        r: dict[str, Any] = {"format": fmt, "format_kr": FORMAT_LABELS_KR.get(fmt, fmt), "n": len(g),
+                             "n_views": int(g["views"].notna().sum()), "median_views": g["views"].median(),
+                             "median_engagement": g["engagement"].median()}
+        for o in objs:
+            vals = g[o.column].dropna()
+            r[f"{o.key}_index"] = float(2 ** vals.median()) if len(vals) else np.nan
+            r[f"{o.key}_n"] = len(vals)
+        rows.append(r)
+    out = pd.DataFrame(rows)
+    if len(out) and objs:
+        out = out.sort_values(f"{objs[0].key}_index", ascending=False, na_position="last").reset_index(drop=True)
+    return out
+
+
+def _analyze_competitors(comp_features: pd.DataFrame, accounts: list[dict], cfg: Config) -> dict[str, Any]:
+    src = comp_features.attrs.get("exposure_source", "engagement_proxy")
+    feats = comp_features if "log2_eng" in comp_features else add_engagement_index(comp_features, cfg)
+    feats = feats.assign(view_index=feats["perf_index"] if src == "views" else np.nan)
+    mature = feats[feats["is_mature"]]
+    need = cfg.analysis.min_group_size * 4
+    candidates = ([OBJECTIVE_BY_KEY["views"]] if src == "views" else []) + [ENGAGEMENT_OBJECTIVE]
+    objs = available_objectives(mature, cfg, candidates)
+    n_views = int(mature["log2_perf"].notna().sum()) if src == "views" else 0
+    n_eng = int(mature["log2_eng"].notna().sum())
+    log_event(logger, STAGE_ANALYZE, "competitor_objectives", exposure_source=src,
+              candidates=[o.key for o in candidates], available=[o.key for o in objs],
+              views_posts=n_views, engagement_posts=n_eng, need_per_objective=need)
+    if src == "views" and "views" not in [o.key for o in objs]:
+        log_event(logger, STAGE_ANALYZE, "competitor_views_insufficient", logging.WARNING, views_posts=n_views,
+                  need=need, detail="조회수가 있는 분석 가능 게시물이 부족해 참여(좋아요+댓글) 기준으로만 분석합니다")
+    cov_acc = {a: _share_notna(g["views"]) for a, g in mature.groupby("account")}
+    cov_fmt = {f: _share_notna(g["views"]) for f, g in mature.groupby("format")}
+    log_event(logger, STAGE_ANALYZE, "competitor_views_coverage", by_account=cov_acc, by_format=cov_fmt)
+    if src == "views":
+        missing = [f for f, c in cov_fmt.items() if c == 0]
+        if missing and any(c > 0 for c in cov_fmt.values()):
+            log_event(logger, STAGE_ANALYZE, "views_missing_formats", logging.WARNING, formats=missing,
+                      detail="이 포맷은 조회수가 제공되지 않아 조회수 분석에서 빠집니다(포맷 비교는 조회수가 있는 포맷끼리만)")
+    cols = [o.column for o in objs]
+    df = mature[mature[cols].notna().any(axis=1)].reset_index(drop=True) if cols else mature.iloc[0:0]
+    if df.empty:
+        log_event(logger, STAGE_ANALYZE, "competitor_insufficient", logging.WARNING, mature=len(mature), need=need,
+                  detail="목표 지표별 분석 가능 게시물이 부족합니다 — 경쟁 계정 수나 --max-posts를 늘리세요")
+        return {}
+
+    primary = objs[0]
+    acc_table = _competitor_accounts(feats, accounts)
+    tests = factor_tests(df, cfg, objs, topic_col=None)
+    tests = tests[tests["factor"].isin(COMPETITOR_FACTORS)].reset_index(drop=True) if len(tests) else tests
+    tags = term_table(df, cfg, "hashtags", objs)
+    fmt_tab = _competitor_formats(df, objs)
+    top_cols = ["account", "local_time", "format", "hook", "views", "view_index", "engagement", "eng_index",
+                "likes", "comments", "permalink"]
+    top_posts = (df[df[primary.column].notna()].sort_values(primary.column, ascending=False)
+                 .groupby("account").head(3)[top_cols].reset_index(drop=True))
+    tz = cfg.analysis.timezone
+    summary = {
+        "accounts": len(acc_table), "posts_total": len(feats), "posts_analyzed": len(df),
+        "posts_young": int((~feats["is_mature"]).sum()), "views_posts": int(df["log2_perf"].notna().sum())
+        if src == "views" else 0, "engagement_posts": int(df["log2_eng"].notna().sum()),
+        "views_coverage": _share_notna(feats["views"]),
+        "date_min": df["timestamp"].min().tz_convert(tz).strftime("%Y-%m-%d"),
+        "date_max": df["timestamp"].max().tz_convert(tz).strftime("%Y-%m-%d"),
+        "timezone": tz, "exposure_source": src, "primary": primary.key, "primary_label": primary.label,
+    }
+    strong = ({o.key: int(((tests["objective"] == o.key) & (tests["evidence"] == "strong")).sum()) for o in objs}
+              if len(tests) else {})
     log_event(logger, STAGE_ANALYZE, "competitors", accounts=len(acc_table), posts=len(df),
-              strong=int((tests["evidence"] == "strong").sum()) if len(tests) else 0)
-    return {"accounts": acc_table, "tests": tests, "hashtags": tags, "top_posts": top_posts,
-            "n_posts": len(df)}
+              objectives=[o.key for o in objs], primary=primary.key, strong=strong,
+              date_min=summary["date_min"], date_max=summary["date_max"])
+    return {"accounts": acc_table, "tests": tests, "hashtags": tags, "top_posts": top_posts, "formats": fmt_tab,
+            "n_posts": len(df), "objectives": [o.key for o in objs],
+            "objective_labels": {o.key: o.label for o in objs}, "primary": primary.key, "exposure_source": src,
+            "summary": summary, "views_coverage_by_account": cov_acc, "views_coverage_by_format": cov_fmt}

@@ -1,3 +1,4 @@
+# VERSION: v1.2.0 — 2026-11-28 — 경쟁 계정 데모에 공개 조회수(view_count) 포함(API와 동일), 난수 순서 불변
 # VERSION: v1.0.0 — 2026-10-15 — 최초 릴리스: '정답이 심어진' 합성 데이터 생성기
 """
 데모/검증용 합성 데이터.
@@ -160,7 +161,8 @@ def _make_caption(rng: np.random.Generator, topic: str, hook_type: str, ctas: li
 def generate_account(seed: int, username: str, n_posts: int, as_of: pd.Timestamp, days: int,
                      followers_start: float, followers_end: float, public_only: bool = False,
                      effect_scale: float = 1.0) -> tuple[pd.DataFrame, dict]:
-    """한 계정의 게시물 이력 생성. public_only=True면 경쟁 계정처럼 좋아요/댓글만 남긴다."""
+    """한 계정의 게시물 이력 생성. public_only=True면 경쟁 계정처럼 공개 지표(조회수 view_count·좋아요·댓글)만
+    남긴다. 조회수 값은 난수를 추가로 뽑지 않으므로 같은 시드의 다른 컬럼 값은 v1.1.2와 동일하다."""
     rng = np.random.default_rng(seed)
     gt = GROUND_TRUTH["views_log2"]
     tz = "Asia/Seoul"
@@ -239,10 +241,11 @@ def generate_account(seed: int, username: str, n_posts: int, as_of: pd.Timestamp
             "children_count": slides, "duration_sec": duration, "thumbnail_url": None,
             "fetched_at": as_of,
             "likes": float(likes), "comments": float(comments),
+            "views": float(round(views)),  # 내 계정=인사이트 views, 경쟁 계정=공개 view_count
         }
         if not public_only:
             row.update({
-                "views": float(round(views)), "reach": float(round(reach)), "saves": float(saves),
+                "reach": float(round(reach)), "saves": float(saves),
                 "shares": float(shares), "follows": float(follows),
                 "profile_visits": float(rng.poisson(max(follows, 0) * rng.uniform(5, 10) + reach * 0.002)),
                 "total_interactions": float(likes + comments + saves + shares),
@@ -308,7 +311,8 @@ def generate_demo(out_dir: str | Path, seed: int = 42, n_posts: int = 220,
                                             ("rival_daily_vlog", 60_000, 75_000)]):
             dfc, mc = generate_account(seed + 100 + j, name, 90, as_of, 300, f0, f1, public_only=True)
             frames.append(dfc)
-            accounts.append(mc)
+            accounts.append({**mc, "source": "demo_business_discovery", "media_fields": "with_views",
+                             "fetched_at": as_of.isoformat()})
         write_posts_csv(pd.concat(frames, ignore_index=True), comp_dir / "posts.csv")
         (comp_dir / "accounts.json").write_text(json.dumps(accounts, ensure_ascii=False, indent=2), encoding="utf-8")
         files["competitors"] = str(comp_dir)

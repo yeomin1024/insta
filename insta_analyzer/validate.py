@@ -1,3 +1,4 @@
+# VERSION: v1.2.0 — 2026-11-28 — 경쟁 계정 조회수 커버리지 안내, 조회수 < 좋아요 이상치 검사 추가
 # VERSION: v1.0.0 — 2026-10-15 — 최초 릴리스: 입력 데이터 무결성 검사
 """
 분석 전 데이터 검증.
@@ -6,8 +7,9 @@
 - 중복 post_id (지표가 가장 큰 행 유지 — 같은 게시물의 최신 수집본)
 - 타임스탬프 누락/미래 시각
 - 음수 지표 → NaN 처리
-- 지표 커버리지(컬럼별 결측률)
+- 지표 커버리지(컬럼별 결측률). 경쟁 계정은 조회수(view_count) 커버리지를 따로 안내
 - 조회수 < 도달 (Meta 정의상 views ≥ reach가 일반적) — 데이터 오류 가능성 경고
+- 조회수 < 좋아요 — 조회 없이 좋아요가 더 많을 수는 없으므로 지표 혼합/집계 오류 가능성
 - 장기 공백(30일+) — 계정 휴면 구간
 - 스토리(기본 제외)
 """
@@ -48,7 +50,8 @@ class ValidationReport:
 
 def validate_posts(df: pd.DataFrame, cfg: Config, as_of: pd.Timestamp,
                    competitor: bool = False) -> tuple[pd.DataFrame, ValidationReport]:
-    """competitor=True: 공개 지표(좋아요·댓글)만 있는 경쟁 계정 데이터 — 인사이트 결측 경고를 생략."""
+    """competitor=True: 공개 지표(조회수 view_count·좋아요·댓글)만 있는 경쟁 계정 데이터 — 인사이트 결측 경고 대신
+    조회수 커버리지를 안내한다."""
     rep = ValidationReport(rows_in=len(df))
     out = df.copy()
 
@@ -98,7 +101,14 @@ def validate_posts(df: pd.DataFrame, cfg: Config, as_of: pd.Timestamp,
     rep.metric_coverage = {c: round(float(out[c].notna().mean()), 3) for c in METRIC_COLUMNS}
     log_event(logger, STAGE_VALIDATE, "metric_coverage", **rep.metric_coverage)
     if competitor:
-        pass
+        n_no_views = int(out["views"].isna().sum())
+        if n_no_views == len(out):
+            rep.add("INFO", "competitor_no_views",
+                    "경쟁 계정 조회수(view_count)가 없어 참여(좋아요+댓글) 기준으로만 분석합니다. v1.2.0 이전에 수집한 "
+                    "데이터라면 benchmark를 다시 실행하세요.", n_no_views)
+        elif n_no_views:
+            rep.add("INFO", "competitor_partial_views",
+                    "조회수가 없는 경쟁 계정 게시물은 조회수 분석에서만 빠지고 참여 분석에는 포함됩니다.", n_no_views)
     elif rep.metric_coverage.get("views", 0) == 0 and rep.metric_coverage.get("reach", 0) == 0:
         rep.add("WARNING", "no_exposure_metric",
                 "조회수/도달 데이터가 없어 좋아요+댓글을 대체 지표로 사용합니다. 인사이트 권한(instagram_manage_insights)이 "
@@ -113,6 +123,11 @@ def validate_posts(df: pd.DataFrame, cfg: Config, as_of: pd.Timestamp,
     if odd.sum() > 0:
         rep.add("INFO", "views_below_reach",
                 "조회수가 도달보다 작은 게시물이 있습니다(구 지표 혼합 또는 집계 지연 가능성).", int(odd.sum()))
+    both_l = out["views"].notna() & out["likes"].notna()
+    odd_l = both_l & (out["views"] < out["likes"])
+    if odd_l.sum() > 0:
+        rep.add("INFO", "views_below_likes",
+                "조회수가 좋아요보다 작은 게시물이 있습니다(구 지표 혼합·집계 지연·잘못된 컬럼 매핑 가능성).", int(odd_l.sum()))
 
     # 7) 장기 공백
     ts = out.sort_values("timestamp")["timestamp"]

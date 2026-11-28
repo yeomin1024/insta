@@ -93,7 +93,7 @@ python run.py --code-repo yeomin1024/insta --source api --results-repo yeomin102
 | 어떤 주제가 돈이 되나? | 주제(콘텐츠 필라)별 **조회수 × 팔로우 전환 쿼드런트**: 핵심 / 도달형 / 전환형 / 재검토 |
 | 해시태그 몇 개? 어떤 태그? | 개수 구간 효과 + 태그별 축소추정 성과 |
 | 바이럴은 우연인가? | 평소 ×3 이상 게시물의 공통 특성 |
-| 경쟁 계정은 뭐가 잘 되나? | 공식 `business_discovery`로 공개 지표 수집 → 같은 방식으로 분석 |
+| 다른(경쟁) 계정은 뭐가 잘 되나? | 공식 `business_discovery`로 **다른 계정 게시물의 조회수(view_count)**·좋아요·댓글 수집 → 계정별 평소 대비 배수로 분석. **내 게시물이 없어도** `analyze-competitors`로 가능(v1.2.0) |
 | 이 초안, 올려도 될까? | `score` 명령: 예상 조회수/팔로우 + "이렇게 바꾸면" what-if |
 
 모든 추천에는 **배수·표본 수·신뢰구간·q값·근거 배지**(강한 근거 / 가능성 있음 / 표본 부족)가 붙습니다.
@@ -183,8 +183,33 @@ python -m insta_analyzer benchmark --data data/me --usernames rival_one,rival_tw
 python -m insta_analyzer --config config.toml analyze --data data/me --out output/me --thumbs .cache/thumbs
 ```
 
+### 다른 계정 조회수 분석 (내 게시물 없이도 가능, v1.2.0)
+
+공개된 **비즈니스/크리에이터 계정**이면 다른 사람 게시물의 조회수·좋아요·댓글을 공식 API로 받아 분석합니다.
+**페이스북 로그인 방식 토큰(`EAA…`)이 필요**합니다 — 인스타그램 로그인 토큰(`IGAA…`)으로 실행하면 API를 호출하기 전에
+`event=business_discovery_unsupported`와 발급 안내를 띄우고 종료 코드 1로 멈춥니다.
+
+```bash
+export IG_ACCESS_TOKEN="EAA..."
+python -m insta_analyzer benchmark --data data/me --usernames rival_one,rival_two --max-posts 100
+python -m insta_analyzer analyze-competitors --data data/me --out output/competitors
+```
+
+- 결과: `output/competitors/report.html`(계정 비교·포맷별 성과·조회수/참여를 올린 요인·계정별 상위 게시물·해시태그),
+  `report.md`, `competitors.json`, `tables/competitor_*.csv`
+- 목표 지표 두 가지를 **각 계정의 평소(직전 20개 게시물 중앙값, 과거만) 대비 배수**로 비교합니다 — 팔로워가 많은 계정이
+  결과를 지배하지 않습니다.
+  - **조회수**(`view_count`) — 조회수가 없는 게시물은 이 지표에서만 빠집니다(계정·포맷별 제공 비율을 로그와 리포트에 표시)
+  - **참여**(좋아요+댓글) — 보조 지표
+- API가 `view_count`를 거부하면 필드를 한 단계씩 줄여 다시 받고(`event=bd_fields_fallback`) 참여 기준으로만 분석합니다.
+- 받을 수 없는 것: 도달·저장·공유·팔로우 유입(계정 주인 전용), 개인 계정, 연령 제한 계정.
+- ⚠️ 해석 주의: `view_count`는 Meta 문서 기준 **유료(광고)+오가닉 합산**이고, 페이스북에 교차 게시한 영상은 페이스북 조회수가
+  합쳐집니다. 광고를 돌린 게시물은 실제보다 잘 된 것처럼 보일 수 있습니다.
+- 내 계정 데이터도 있으면 `analyze` 리포트의 "경쟁 계정 벤치마크" 섹션에 같은 분석이 들어갑니다.
+
 수집기 설계:
-- **비공식 스크래핑은 하지 않습니다**(계정 정지·약관 위반 위험). 경쟁 계정도 공식 `business_discovery`만 사용.
+- **비공식 스크래핑은 하지 않습니다**(계정 정지·약관 위반 위험). 다른 계정도 공식 `business_discovery`만 사용.
+  필드 지원 여부는 계정마다 다시 시험하지 않고 한 번 학습한 단계를 이후 계정에도 씁니다(실패 호출 반복 방지).
 - 인사이트 지표 이름은 API 버전마다 바뀝니다(예: 2025년 `impressions`/`plays` → `views`). 그래서 후보 지표를 요청하고,
   거부되면 **지표별로 다시 요청해 지원 안 되는 지표를 학습·기록**한 뒤 이후엔 빼고 요청합니다. 구버전이면 `plays/impressions`로 대체.
 - 게시 후 30일이 지난 시점에 받은 인사이트는 확정치로 보고 **디스크 캐시 재사용**(재실행 시 API 호출 최소화).

@@ -2,6 +2,52 @@
 
 형식: `버전 — 날짜 — 변경 내용(이유) — 영향 받은 모듈`
 
+## v1.2.0 — 2026-11-28 — 다른 계정 조회수 분석 + 내 게시물 없이 다른 계정만 분석 (v1.1.2 → v1.2.0)
+
+요청: "다른 사람 게시물 조회수 분석". v1.1.2는 경쟁 계정에서 좋아요·댓글만 받아(조회수 미요청) 참여 기준으로만 분석했고,
+내 게시물이 0개면 경쟁 계정 단계 전에 분석이 멈췄다.
+
+### 수집 — `sources/graph_api.py::fetch_competitors`
+- business_discovery 게시물 필드에 `view_count` 추가 → 표준 스키마 `views`로 저장(`_media_to_row`).
+- 필드 거부(code 100) 시 `with_views → no_views → basic` 순으로 한 단계씩 줄여 재요청(`event=bd_fields_fallback`).
+  줄인 단계는 이후 계정에도 적용(필드 지원은 API 수준 — 계정마다 실패 호출 반복 방지).
+- 인스타그램 로그인 토큰(graph.instagram.com) 또는 `nonexisting field (business_discovery)` 응답이면
+  `BusinessDiscoveryUnavailable`로 즉시 중단 + 페이스북 로그인 토큰 발급 안내(이전: 필드만 바꿔 3회 재시도 후
+  "개인 계정 불가"라는 틀린 안내). 인스타그램 로그인 토큰은 API 호출 0회로 중단.
+- 계정별 `views_coverage`·포맷별 조회수 제공 비율·중앙 조회수 로그, `accounts.json`에 `media_fields`·`views_coverage` 기록.
+
+### 분석 — `features.py`, `analysis.py`, `validate.py`
+- `build_features(..., exposure_source=)`: 노출 지표 강제 지정(경쟁 계정은 조회수가 하나라도 있으면 `views`). 잘못된 값은 ValueError.
+- `add_engagement_index()`: 좋아요+댓글 '평소 대비' 지수 `log2_eng` — 조회수 지수와 같은 과거 전용 기준선(shift(1)).
+- 경쟁 계정 목표 지표 2개: `views`(조회수 지수, 주 지표) + `engagement`(참여 지수). 조회수 없는 게시물은 views에서만 빠짐.
+  조회수가 일부 포맷에만 있으면 `event=views_missing_formats` 경고. 내 계정 목표 목록(`OBJECTIVES`)은 그대로.
+- 계정 비교표에 중앙 조회수·조회/팔로워·참여/조회·조회수 제공 비율 추가, 포맷별 성과표 추가.
+- ⚠️ 정의 변경(정확성): 계정 비교표의 중앙값(참여·조회수)을 **성숙(게시 7일 이상) 게시물로만** 계산.
+  이전엔 집계 중인 최근 게시물까지 포함해 중앙값이 낮게 나올 수 있었다. 게시물 수·주당 게시는 전체 기준 유지.
+- 검증: 경쟁 계정 조회수 커버리지 안내(`competitor_no_views` / `competitor_partial_views`),
+  `views_below_likes`(조회수 < 좋아요 이상치) 검사 추가.
+
+### 경쟁 계정 전용 실행 — `pipeline.py`, `cli.py`, `report/html_report.py`
+- `analyze-competitors` 명령 / `run_competitor_pipeline()`: `<data>/competitors`만으로 리포트 생성(내 게시물 0개 가능).
+  출력 `report.html`, `report.md`, `competitors.json`, `tables/competitor_*.csv`.
+- `analyze`가 내 게시물 0개로 실패할 때 경쟁 계정 데이터가 있으면 `analyze-competitors` 사용 안내.
+- `benchmark`: 수집 계정 0개면 기존 데이터를 덮어쓰지 않고 종료 코드 1. 조회수 포함 게시물 수 출력.
+- 리포트 경쟁 계정 섹션: 조회수/참여 요인 각각, 포맷별 성과, 해석 주의(view_count = 유료+오가닉, 페이스북 교차 게시 합산).
+- 데모(`sources/demo.py`): 경쟁 계정에 공개 조회수 포함(API와 동일). 난수 순서 불변 → 내 계정 데모 데이터 동일.
+
+### 변경 전후 비교 (데모, seed 42, 기준 시각 2026-10-15 09:00 UTC)
+- 내 계정: 요인 검정 265행·추천 23개 **완전 일치**, `examples/sample_report.md`는 버전 표기 1줄만 다름.
+- 경쟁 계정(246개 게시물): v1.1.2 참여 기준 → v1.2.0 조회수 기준 주 지표 추가.
+  조회수 요인(강한 근거): 릴스 ×1.77, 캐러셀 ×0.77, 단일 사진 ×0.63, 해시태그 16개+ ×0.71 — 심어둔 효과와 방향 일치.
+  참여 지수 배수는 v1.1.2와 동일(최대 차이 0), CI는 부트스트랩 난수 키에 목표 이름이 들어가 소폭 다름.
+- 실행 시간(전체 데모 파이프라인, 3회 중앙값): 3.41초 → 3.74초(경쟁 계정 조회수 목표 추가분), 조회수 없는 데이터는 3.32초.
+  `analyze-competitors` 단독 1.4초.
+- 테스트 56개 → 73개(`tests/test_competitors.py` 17개).
+
+### 미변경
+- 실행기(`runner/run.py`)·워크플로: 그대로. api 소스에서 내 게시물이 0개면 여전히 analyze 단계에서 실패한다
+  (경쟁 계정 전용 실행을 실행기에 연결하는 것은 후속 작업).
+
 ## v1.1.2 — 2026-10-15 — 토큰 하나만으로 API 연결 (v1.1.1 → v1.1.2)
 
 문제: 가장 쉬운 '인스타그램 로그인' 방식 토큰은 `graph.instagram.com`을 써야 하는데 Actions는 기본값

@@ -1,3 +1,4 @@
+# VERSION: v1.2.0 — 2026-11-28 — 경쟁 계정 섹션: 조회수·참여 두 목표 + 해석 주의, 경쟁 계정 전용 리포트(HTML/MD)
 # VERSION: v1.0.0 — 2026-10-15 — 최초 릴리스: 단일 파일 HTML 리포트 + Markdown 요약
 """
 리포트 생성(외부 의존성 없음).
@@ -446,27 +447,68 @@ def _experiments(exps: list[dict[str, str]]) -> str:
     return table(pd.DataFrame(exps), [("name", "실험", None), ("why", "이유", None), ("how", "방법", None)])
 
 
+COMP_OBJ_TITLES = {"views": ("조회수", "다른 계정에서 조회수를 올린 요인"),
+                   "engagement": ("참여(좋아요+댓글)", "다른 계정에서 참여를 올린 요인")}
+COMP_CAVEATS = [
+    "조회수(view_count)는 Meta 문서 기준 <b>유료(광고)+오가닉 합산</b>입니다. 광고를 돌린 게시물은 실제보다 잘 된 것처럼 보일 수 있습니다.",
+    "페이스북에 교차 게시한 영상은 <b>페이스북 조회수가 합쳐집니다</b>.",
+    "도달·저장·공유·팔로우 유입은 계정 주인만 볼 수 있어 다른 계정 분석에는 없습니다.",
+    "공개된 비즈니스/크리에이터 계정만 조회됩니다(개인·연령 제한 계정 불가). 좋아요 수를 숨긴 게시물은 참여 분석에서 빠질 수 있습니다.",
+    "각 계정의 '평소(직전 게시물 중앙값) 대비 배수'끼리 비교하므로 팔로워 수가 큰 계정이 결과를 지배하지 않습니다.",
+]
+
+
 def _competitors(comp: dict[str, Any] | None) -> str:
     if not comp:
         return ""
-    parts = ['<p class="lead">공식 business_discovery로 수집한 공개 지표(좋아요+댓글)를 각 계정의 자체 기준선으로 정규화해 '
-             '함께 분석했습니다. 조회수·팔로우 지표는 공개되지 않으므로 참여 기반 결과입니다.</p>']
+    objs = comp.get("objectives") or []
+    has_views = "views" in objs
+    if has_views:
+        lead = ("공식 business_discovery로 수집한 공개 지표 — <b>조회수(view_count)</b>와 좋아요+댓글 — 를 각 계정의 자체 "
+                "기준선(과거 게시물만)으로 정규화해 함께 분석했습니다.")
+    else:
+        lead = ("공식 business_discovery로 수집한 공개 지표(좋아요+댓글)를 각 계정의 자체 기준선으로 정규화해 함께 "
+                "분석했습니다. 조회수(view_count)가 없거나 부족해 <b>참여 기반 결과</b>입니다.")
+    parts = [f'<p class="lead">{lead}</p>']
     parts.append(table(comp["accounts"], [
         ("account", "계정", None), ("followers", "팔로워", compact), ("posts", "게시물", lambda v: f"{int(v)}"),
-        ("posts_per_week", "주당 게시", num), ("median_engagement", "중앙 참여", compact),
+        ("posts_per_week", "주당 게시", num), ("median_views", "중앙 조회수", compact),
+        ("views_per_follower", "조회/팔로워", lambda v: num(v, 2)), ("median_engagement", "중앙 참여", compact),
+        ("engagement_per_view", "참여/조회", lambda v: pct(v, 2)),
         ("engagement_per_follower", "참여/팔로워", lambda v: pct(v, 2)), ("reel_share", "릴스 비중", pct),
-        ("carousel_share", "캐러셀 비중", pct), ("median_hashtags", "해시태그 중앙값", num), ("top_hour", "주 게시 시간", None)]))
+        ("carousel_share", "캐러셀 비중", pct), ("median_hashtags", "해시태그 중앙값", num),
+        ("top_hour", "주 게시 시간", None), ("views_coverage", "조회수 제공", pct)]))
+    parts.append('<p class="muted">중앙값은 게시 후 집계가 끝난(성숙) 게시물 기준입니다.</p>')
+    fmts = comp.get("formats")
+    if fmts is not None and len(fmts):
+        cols = [("format_kr", "포맷", None), ("n", "게시물", lambda v: f"{int(v)}")]
+        if has_views:
+            cols += [("views_index", "조회수 지수(중앙)", fmt_mult), ("views_n", "조회수 n", lambda v: f"{int(v)}"),
+                     ("median_views", "중앙 조회수(참고)", compact)]
+        if "engagement" in objs:
+            cols += [("engagement_index", "참여 지수(중앙)", fmt_mult), ("median_engagement", "중앙 참여(참고)", compact)]
+        parts.append("<h3>포맷별 성과</h3>" + table(fmts, cols) +
+                     '<p class="muted">지수 = 그 계정 평소 대비 배수. 원값 중앙 조회수는 계정 규모가 섞인 참고치입니다.</p>')
     tests = comp.get("tests")
-    if tests is not None and len(tests):
-        rows = _forest_rows(tests, "views")
-        if rows:
-            parts.append("<h3>경쟁 계정에서 참여를 올린 요인</h3>" + svg.forest_plot(rows, "경쟁 계정 풀링 요인 효과"))
-    parts.append("<h3>경쟁 계정별 상위 게시물</h3>" + _comp_posts(comp.get("top_posts")))
-    if comp.get("hashtags") is not None and len(comp["hashtags"]):
-        tags = comp["hashtags"].head(12).assign(label=lambda d: "#" + d["term"].astype(str))
-        parts.append("<h3>경쟁 계정에서 잘 된 해시태그</h3>" + table(tags, [
-            ("label", "해시태그", None), ("n", "사용", lambda v: f"{int(v)}"),
-            ("views_lift", "참여(축소)", fmt_mult)]))
+    for key in objs:
+        if tests is None or not len(tests):
+            break
+        _, title = COMP_OBJ_TITLES.get(key, (key, key))
+        rows = _forest_rows(tests, key)
+        body = (svg.forest_plot(rows, title) if rows else
+                '<p class="muted">근거 기준(강한 근거/가능성 있음)을 통과한 요인이 없습니다.</p>')
+        parts.append(f"<h3>{esc(title)}</h3>" + body + _all_tests_table(tests, key))
+    parts.append("<h3>다른 계정별 상위 게시물</h3>" + _comp_posts(comp.get("top_posts")))
+    tags = comp.get("hashtags")
+    if tags is not None and len(tags):
+        t = tags.head(12).assign(label=lambda d: "#" + d["term"].astype(str))
+        cols = [("label", "해시태그", None), ("n", "사용", lambda v: f"{int(v)}")]
+        for key in objs:
+            if f"{key}_lift" in t:
+                cols.append((f"{key}_lift", f"{COMP_OBJ_TITLES.get(key, (key,))[0]}(축소)", fmt_mult))
+        parts.append("<h3>다른 계정에서 잘 된 해시태그</h3>" + table(t, cols))
+    parts.append("<details><summary>해석 주의</summary><ul>" + "".join(f"<li>{c}</li>" for c in COMP_CAVEATS) +
+                 "</ul></details>")
     return "".join(parts)
 
 
@@ -479,8 +521,15 @@ def _comp_posts(df: pd.DataFrame | None) -> str:
     d["hook_link"] = [f'<a href="{esc(p)}" target="_blank" rel="noopener">{esc((h or "")[:44])}</a>'
                       if isinstance(p, str) and p.startswith("http") else esc((h or "")[:44])
                       for h, p in zip(d["hook"], d["permalink"])]
-    return table(d, [("account", "계정", None), ("when", "날짜", None), ("fmt", "포맷", None),
-                     ("hook_link", "첫 줄", "raw"), ("perf_index", "평소 대비", fmt_mult), ("likes", "좋아요", compact)])
+    cols = [("account", "계정", None), ("when", "날짜", None), ("fmt", "포맷", None), ("hook_link", "첫 줄", "raw")]
+    if "views" in d and d["views"].notna().any():
+        cols += [("views", "조회수", compact), ("view_index", "조회수 평소 대비", fmt_mult)]
+    cols += [("likes", "좋아요", compact), ("comments", "댓글", compact)]
+    if "eng_index" in d:
+        cols.append(("eng_index", "참여 평소 대비", fmt_mult))
+    elif "perf_index" in d:
+        cols.append(("perf_index", "평소 대비", fmt_mult))
+    return table(d, cols)
 
 
 def _quality(res: AnalysisResult, cfg: Config) -> str:
@@ -634,4 +683,121 @@ def render_markdown(res: AnalysisResult, recs: list[Recommendation], experiments
         out += ["", "## 데이터 품질", ""]
         out += [f"- [{i.level}] {i.message} ({i.count})" for i in res.validation.issues]
     out += ["", f"_insta_analyzer v{__version__}_", ""]
+    return "\n".join(out)
+
+
+# ----------------------------------------------------------------------------------------
+# 경쟁(다른) 계정 전용 리포트 — 내 게시물 없이 analyze-competitors로 생성
+# ----------------------------------------------------------------------------------------
+def _comp_tiles(s: dict[str, Any]) -> str:
+    tiles = [
+        ("분석 계정", f"{s['accounts']}개", "공개 비즈니스/크리에이터 계정"),
+        ("분석 게시물", f"{s['posts_analyzed']}개", f"전체 {s['posts_total']} · 집계 중 {s['posts_young']}"),
+        ("조회수 제공", pct(s.get("views_coverage")), f"조회수 분석 {s.get('views_posts', 0)}개 게시물"),
+        ("주 목표 지표", s.get("primary_label", "-"), "평소 대비 배수로 비교"),
+    ]
+    return '<div class="tiles">' + "".join(
+        f'<div class="tile"><div class="k">{esc(k)}</div><div class="v">{esc(v)}</div><div class="d">{esc(d)}</div></div>'
+        for k, v, d in tiles) + "</div>"
+
+
+def _comp_quality(v, comp: dict[str, Any], cfg: Config) -> str:
+    parts = [f'<p>입력 {v.rows_in}행 → 검증 후 {v.rows_out}행. 게시 {cfg.analysis.min_post_age_days:g}일 미만(집계 중) '
+             f'게시물과 계정별 첫 {cfg.analysis.baseline_min_periods}개(기준선 없음)는 지수 분석에서 제외했습니다.</p>']
+    issues = pd.DataFrame([{"level": i.level, "message": i.message, "count": i.count} for i in v.issues])
+    if len(issues):
+        parts.append(table(issues, [("level", "수준", None), ("message", "내용", None),
+                                    ("count", "건수", lambda x: f"{int(x)}")]))
+    cov = pd.DataFrame([{"key": k, "coverage": c} for k, c in (comp.get("views_coverage_by_account") or {}).items()])
+    covf = pd.DataFrame([{"key": FORMAT_LABELS_KR.get(k, k), "coverage": c}
+                         for k, c in (comp.get("views_coverage_by_format") or {}).items()])
+    parts.append("<details><summary>조회수(view_count) 제공 비율</summary>" +
+                 "<h3>계정별</h3>" + table(cov, [("key", "계정", None), ("coverage", "조회수 있는 비율", pct)]) +
+                 "<h3>포맷별</h3>" + table(covf, [("key", "포맷", None), ("coverage", "조회수 있는 비율", pct)]) +
+                 "</details>")
+    return "".join(parts)
+
+
+COMP_METHOD = """
+<ul>
+<li><b>수집</b>: 공식 Instagram Graph API <code>business_discovery</code>(페이스북 로그인 방식 토큰). 비공식 스크래핑 없음.</li>
+<li><b>지수</b>: 게시물별 조회수(또는 좋아요+댓글) ÷ 같은 계정의 <i>직전</i> {w}개 성숙 게시물 중앙값. 자기 자신·미래 게시물은
+기준선에 들어가지 않습니다(룩어헤드 방지). 게시 {age}일 미만 게시물은 집계 중이라 제외합니다.</li>
+<li><b>요인 검정</b>: 각 요인 수준 vs 나머지 Mann-Whitney U → 목표 지표별 BH-FDR q값, 부트스트랩 {b}회 95% CI(시드 {seed}).
+강한 근거 = q ≤ {q} 이고 CI가 ×1.00을 걸치지 않음, 가능성 있음 = p ≤ {p}. 그룹 표본 {n}개 미만은 '표본 부족'.</li>
+<li><b>해시태그</b>: 사용 {mt}회 이상 태그만, 축소추정(가상 표본 {k}개)으로 우연한 대박 1건의 영향을 줄였습니다.</li>
+</ul>
+"""
+
+
+def render_competitor_html(comp: dict[str, Any], validation, cfg: Config, generated_at: pd.Timestamp) -> str:
+    s = comp["summary"]
+    a = cfg.analysis
+    sections = [
+        ("bench", "다른 계정 성과 분석", _competitors(comp)),
+        ("quality", "데이터 품질", _comp_quality(validation, comp, cfg)),
+        ("method", "방법론", COMP_METHOD.format(w=a.baseline_window, age=f"{a.min_post_age_days:g}",
+                                              b=a.bootstrap_samples, seed=a.random_seed, q=a.fdr_q_strong,
+                                              p=a.p_suggestive, n=a.min_group_size, mt=a.min_term_count,
+                                              k=f"{a.shrinkage_k:g}")),
+    ]
+    toc = "".join(f'<a href="#{sid}">{esc(t)}</a>' for sid, t, _ in sections)
+    body = "".join(f'<section id="{sid}"><h2>{esc(t)}</h2>{content}</section>' for sid, t, content in sections)
+    names = ", ".join("@" + str(x) for x in comp["accounts"]["account"].head(6))
+    return f"""<!doctype html>
+<html lang="ko"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>{esc("다른 계정 성과 리포트")}</title><style>{CSS}</style></head>
+<body><div class="wrap">
+<header><button class="theme-btn" id="themeBtn" type="button">테마: 자동</button>
+<h1>다른 계정 조회수·참여 분석</h1>
+<p class="sub">{esc(names)} · 데이터 {esc(s['date_min'])} ~ {esc(s['date_max'])} · 시간대 {esc(s['timezone'])} ·
+ 생성 {generated_at.tz_convert(cfg.analysis.timezone):%Y-%m-%d %H:%M}</p></header>
+<div class="disclaimer">⚠️ {esc(DISCLAIMER)}</div>
+{_comp_tiles(s)}
+<nav class="toc">{toc}</nav>
+{body}
+<footer>insta_analyzer v{__version__} · 다른 계정 전용 분석 · 주 지표: {esc(s['primary_label'])} ·
+ 분석 게시물 {s['posts_analyzed']}개</footer>
+</div><script>{THEME_JS}</script></body></html>"""
+
+
+def render_competitor_markdown(comp: dict[str, Any], validation, cfg: Config) -> str:
+    s = comp["summary"]
+    objs = comp.get("objectives") or []
+    out = ["# 다른 계정 조회수·참여 분석", "", f"> ⚠️ {DISCLAIMER}", "",
+           f"- 데이터: {s['date_min']} ~ {s['date_max']} · 계정 {s['accounts']}개 · 분석 {s['posts_analyzed']}개 "
+           f"(전체 {s['posts_total']}, 집계 중 {s['posts_young']})",
+           f"- 조회수 제공 {pct(s['views_coverage'])} · 주 지표: {s['primary_label']}", "",
+           "## 계정 비교", "",
+           _md_table(comp["accounts"], [("account", "계정", None), ("followers", "팔로워", compact),
+                                        ("posts", "게시물", lambda v: f"{int(v)}"),
+                                        ("median_views", "중앙 조회수", compact),
+                                        ("views_per_follower", "조회/팔로워", lambda v: num(v, 2)),
+                                        ("median_engagement", "중앙 참여", compact),
+                                        ("engagement_per_view", "참여/조회", lambda v: pct(v, 2)),
+                                        ("reel_share", "릴스 비중", pct)])]
+    fmts = comp.get("formats")
+    if fmts is not None and len(fmts):
+        cols = [("format_kr", "포맷", None), ("n", "n", lambda v: f"{int(v)}")]
+        cols += [(f"{k}_index", f"{COMP_OBJ_TITLES.get(k, (k,))[0]} 지수", fmt_mult) for k in objs]
+        out += ["## 포맷별 성과", "", _md_table(fmts, cols)]
+    tests = comp.get("tests")
+    for key in objs:
+        if tests is None or not len(tests):
+            break
+        t = tests[(tests["objective"] == key) & tests["evidence"].isin(["strong", "suggestive"])]
+        t = t.sort_values("lift", ascending=False)
+        out += [f"## {COMP_OBJ_TITLES.get(key, (key, key))[1]}", ""]
+        if t.empty:
+            out += ["_근거 기준을 통과한 요인 없음_", ""]
+            continue
+        for r in t.itertuples():
+            out.append(f"- {_factor_label(r)}: ×{r.lift:.2f} (n={int(r.n)} vs {int(r.n_rest)}, 95% CI "
+                       f"{fmt_mult(r.lift_lo)}–{fmt_mult(r.lift_hi)}, q={r.q:.3f}, "
+                       f"{EVIDENCE_LABELS_KR.get(r.evidence, r.evidence)})")
+        out.append("")
+    out += ["## 해석 주의", ""] + [f"- {c.replace('<b>', '**').replace('</b>', '**')}" for c in COMP_CAVEATS]
+    if validation is not None and validation.issues:
+        out += ["", "## 데이터 품질", ""] + [f"- [{i.level}] {i.message} ({i.count})" for i in validation.issues]
+    out += ["", f"_insta_analyzer v{__version__} · 다른 계정 전용 분석_", ""]
     return "\n".join(out)

@@ -1,3 +1,4 @@
+# VERSION: v1.2.0 — 2026-11-28 — analyze-competitors(다른 계정만 분석) 추가, benchmark 수집 0개면 기존 데이터 보존·종료 코드 1
 # VERSION: v1.1.2 — 2026-10-15 — API 호스트 자동 선택·IG_USER_ID 선택 입력(자동 탐색), API 오류도 정상 종료 처리
 # VERSION: v1.1.0 — 2026-10-15 — INSTA_CACHE_DIR 환경변수, import-csv --as-of 시간대 오프셋 지원(실행기 연동)
 # VERSION: v1.0.0 — 2026-10-15 — 최초 릴리스: 명령줄 인터페이스
@@ -5,8 +6,9 @@
 사용 예:
   python -m insta_analyzer demo                       # 합성 데이터로 바로 체험 → output/demo/report.html
   python -m insta_analyzer import-csv export*.csv --out data/me --followers 12000
-  python -m insta_analyzer fetch --out data/me        # IG_ACCESS_TOKEN, IG_USER_ID 환경변수 필요
-  python -m insta_analyzer benchmark --data data/me --usernames rival1,rival2
+  python -m insta_analyzer fetch --out data/me        # IG_ACCESS_TOKEN 환경변수 필요(IG_USER_ID는 선택)
+  python -m insta_analyzer benchmark --data data/me --usernames rival1,rival2   # 페이스북 로그인 토큰(EAA…)
+  python -m insta_analyzer analyze-competitors --data data/me --out output/competitors   # 내 게시물 없이도 가능
   python -m insta_analyzer analyze --data data/me --out output/me --config config.toml
   python -m insta_analyzer score --model-dir output/me --format reel --when "2026-10-20 20:00" \\
          --caption "자취 요리 꼭 알아야 할 3가지 ..."
@@ -170,10 +172,72 @@ def cmd_benchmark(args) -> int:
     names = [n for n in args.usernames.split(",") if n.strip()]
     posts, accounts = fetch_competitors(client, user_id, names, args.max_posts)
     d = Path(args.data) / "competitors"
+    if not accounts:  # 전부 실패: 이전에 잘 받아둔 데이터를 빈 파일로 덮어쓰지 않는다
+        log_event(logger, STAGE_CLI, "benchmark_empty", logging.ERROR, requested=len(names), out_dir=str(d),
+                  next_step="사용자 이름 철자와 공개 비즈니스/크리에이터 계정인지 확인하세요(개인 계정 불가). 기존 데이터는 그대로 둡니다")
+        out(f"수집된 계정이 없습니다(요청 {len(names)}개). 기존 데이터는 바꾸지 않았습니다: {d}", file=sys.stderr)
+        return 1
     d.mkdir(parents=True, exist_ok=True)
     write_posts_csv(posts, d / "posts.csv")
     (d / "accounts.json").write_text(json.dumps(accounts, ensure_ascii=False, indent=2), encoding="utf-8")
-    out(f"경쟁 계정 {len(accounts)}개, 게시물 {len(posts)}개 → {d}")
+    n_views = int(posts["views"].notna().sum())
+    out(f"다른 계정 {len(accounts)}개, 게시물 {len(posts)}개(조회수 포함 {n_views}개) → {d}")
+    if len(posts) and n_views == 0:
+        out("  ⚠️ 조회수(view_count)를 받지 못했습니다 — 좋아요+댓글 기준으로만 분석됩니다(로그의 bd_fields_fallback 참고).")
+    return 0
+
+
+def _print_competitor_summary(co) -> None:
+    from insta_analyzer.analysis import ENGAGEMENT_OBJECTIVE, OBJECTIVE_BY_KEY
+
+    comp, s = co.competitors, co.competitors["summary"]
+    labels = {"views": OBJECTIVE_BY_KEY["views"].label, "engagement": ENGAGEMENT_OBJECTIVE.label}
+
+    def fmt_n(v) -> str:
+        return "–" if v is None or v != v else f"{v:,.0f}"
+
+    out("\n" + "=" * 72)
+    out(f" 다른 계정 {s['accounts']}개 · 분석 게시물 {s['posts_analyzed']}개 ({s['date_min']} ~ {s['date_max']})")
+    out(f" 조회수 제공 {s['views_coverage'] * 100:.0f}% · 주 지표: {s['primary_label']}")
+    out("=" * 72)
+    out("계정 비교(성숙 게시물 중앙값):")
+    for r in comp["accounts"].itertuples():
+        vpf = "–" if r.views_per_follower != r.views_per_follower else f"{r.views_per_follower:.2f}"
+        out(f"  @{r.account}: 팔로워 {fmt_n(r.followers)} · 게시물 {r.posts} · 중앙 조회수 {fmt_n(r.median_views)} "
+            f"(팔로워당 {vpf}) · 중앙 참여 {fmt_n(r.median_engagement)} · 릴스 {r.reel_share * 100:.0f}%")
+    tests = comp.get("tests")
+    for key in comp["objectives"]:
+        if tests is None or not len(tests):
+            break
+        t = tests[(tests["objective"] == key) & tests["evidence"].isin(["strong", "suggestive"])]
+        t = t.reindex(t["lift"].sub(1).abs().sort_values(ascending=False).index).head(6)
+        out(f"\n[{labels.get(key, key)}] 평소 대비 차이가 확인된 요인:")
+        if t.empty:
+            out("  - 근거 기준을 통과한 요인이 없습니다(표본을 늘려 보세요).")
+        for r in t.itertuples():
+            ev = EVIDENCE_LABELS_KR.get(r.evidence, r.evidence)
+            name = r.level_kr if r.kind == "binary" else f"{r.factor_kr}: {r.level_kr}"
+            out(f"  {'+' if r.lift >= 1 else '−'} {name} ×{r.lift:.2f} (n={int(r.n)}, q={r.q:.3f}, {ev})")
+    top = comp.get("top_posts")
+    if top is not None and len(top):
+        out(f"\n계정별 최고 게시물({labels.get(comp['primary'], comp['primary'])} 기준):")
+        for r in top.groupby("account").head(1).itertuples():
+            idx = r.view_index if comp["primary"] == "views" else r.eng_index
+            out(f"  @{r.account} {r.local_time:%Y-%m-%d} {r.format} 조회수 {fmt_n(r.views)} · 평소 대비 ×{idx:.2f} "
+                f"· {(r.hook or '')[:30]}")
+    out("\n출력 파일:")
+    for name in ("html", "markdown", "competitors_json"):
+        if name in co.files:
+            out(f"  {name:16s} {co.files[name]}")
+    out("\n⚠️  연구·교육용 분석입니다. 다른 계정의 조회수는 유료(광고)+오가닉 합산이며, 과거 상관관계는 미래 성과를 보장하지 않습니다.\n")
+
+
+def cmd_analyze_competitors(args) -> int:
+    from insta_analyzer.pipeline import run_competitor_pipeline
+
+    cfg = _cfg(args)
+    co = run_competitor_pipeline(args.data, args.out, cfg, args.as_of, args.competitors)
+    _print_competitor_summary(co)
     return 0
 
 
@@ -286,6 +350,14 @@ def build_parser() -> argparse.ArgumentParser:
     a.add_argument("--thumbs", default=None, help="썸네일 캐시 폴더(시각 피처)")
     a.add_argument("--competitors", default=None, help="경쟁 계정 데이터 폴더(기본: <data>/competitors)")
     a.set_defaults(func=cmd_analyze)
+
+    x = sub.add_parser("analyze-competitors",
+                       help="다른(경쟁) 계정만 분석 — 내 게시물 없이도 가능(먼저 benchmark로 수집)")
+    x.add_argument("--data", default="data/me", help="benchmark --data와 같은 폴더(<data>/competitors 사용)")
+    x.add_argument("--competitors", default=None, help="다른 계정 데이터 폴더를 직접 지정")
+    x.add_argument("--out", default="output/competitors")
+    x.add_argument("--as-of", default=None, help="분석 기준 시각(기본: 수집 시각)")
+    x.set_defaults(func=cmd_analyze_competitors)
 
     s = sub.add_parser("score", help="게시 전 초안 점수화 + what-if")
     s.add_argument("--model-dir", default="output/me")

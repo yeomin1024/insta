@@ -1,3 +1,4 @@
+# VERSION: v1.2.0 — 2026-11-28 — 다른 계정 조회수 분석
 # VERSION: v1.1.2 — 2026-10-15 — 토큰만으로 API 연결
 [build-system]
 requires = ["setuptools>=68"]
@@ -5,7 +6,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "insta-analyzer"
-version = "1.1.2"
+version = "1.2.0"
 description = "인스타그램 콘텐츠 성과 분석기 — 조회수·팔로워를 늘리는 게시물 특성을 통계적으로 검증 (연구·교육용)"
 readme = "README.md"
 requires-python = ">=3.10"

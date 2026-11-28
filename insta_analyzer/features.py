@@ -1,3 +1,4 @@
+# VERSION: v1.2.0 — 2026-11-28 — build_features(exposure_source=…) 노출 지표 지정, 참여(좋아요+댓글) 지수 add_engagement_index
 # VERSION: v1.0.0 — 2026-10-15 — 최초 릴리스: 게시물 피처 + '과거 전용' 기준선 성과지수
 """
 게시물 단위 피처 계산.
@@ -81,6 +82,12 @@ def choose_exposure_metric(df: pd.DataFrame, min_coverage: float = 0.5) -> str:
     return "engagement_proxy"
 
 
+def engagement_values(df: pd.DataFrame) -> pd.Series:
+    """좋아요+댓글. 둘 다 없으면 NaN(0으로 채우면 '참여 0'으로 잘못 해석된다)."""
+    eng = df["likes"].fillna(0) + df["comments"].fillna(0)
+    return eng.where(~(df["likes"].isna() & df["comments"].isna()))
+
+
 def _caption_features(captions: pd.Series, cfg: Config) -> pd.DataFrame:
     hooks = [tx.hook_line(c) for c in captions]
     hook_flags = [tx.classify_hook(h) for h in hooks]
@@ -122,8 +129,15 @@ def _past_rolling_median(df: pd.DataFrame, col: str, window: int, min_periods: i
     )
 
 
-def build_features(posts: pd.DataFrame, cfg: Config, as_of: pd.Timestamp) -> pd.DataFrame:
-    """표준 스키마 게시물 → 분석용 피처 테이블."""
+def build_features(posts: pd.DataFrame, cfg: Config, as_of: pd.Timestamp,
+                   exposure_source: str | None = None) -> pd.DataFrame:
+    """표준 스키마 게시물 → 분석용 피처 테이블.
+
+    exposure_source: None이면 커버리지로 자동 선택(조회수 → 도달 → 좋아요+댓글).
+    지정하면 그 지표를 그대로 쓴다(경쟁 계정: 일부 게시물만 조회수가 있어도 조회수 지수를 만들기 위해).
+    값이 없는 게시물은 지수가 NaN이 되어 해당 목표 지표 분석에서만 빠진다."""
+    if exposure_source is not None and exposure_source not in EXPOSURE_SOURCES:
+        raise ValueError(f"알 수 없는 노출 지표: {exposure_source} (가능: {', '.join(EXPOSURE_SOURCES)})")
     a = cfg.analysis
     with timed_stage(logger, STAGE_FEATURE, "build_features", rows=len(posts)) as done:
         df = posts.sort_values(["account", "timestamp"], kind="mergesort").reset_index(drop=True).copy()
@@ -171,10 +185,12 @@ def build_features(posts: pd.DataFrame, cfg: Config, as_of: pd.Timestamp) -> pd.
         df["is_mature"] = df["age_days"] >= a.min_post_age_days
 
         # --- 노출 지표 선택 & 성과지수 ---
-        source = choose_exposure_metric(df)
+        source = exposure_source or choose_exposure_metric(df)
+        if exposure_source:
+            log_event(logger, STAGE_FEATURE, "exposure_forced", source=source,
+                      coverage=round(float(df[source].notna().mean()), 3) if source in df and len(df) else None)
         if source == "engagement_proxy":
-            df["exposure"] = df["likes"].fillna(0) + df["comments"].fillna(0)
-            df.loc[df["likes"].isna() & df["comments"].isna(), "exposure"] = np.nan
+            df["exposure"] = engagement_values(df)
         else:
             df["exposure"] = df[source]
         df.attrs["exposure_source"] = source
@@ -212,3 +228,22 @@ def build_features(posts: pd.DataFrame, cfg: Config, as_of: pd.Timestamp) -> pd.
                       rows_without_baseline=len(df) - n_base,
                       detail=f"계정별 첫 {a.baseline_min_periods}개 게시물은 기준선이 없어 지수 분석에서 제외")
     return df
+
+
+def add_engagement_index(df: pd.DataFrame, cfg: Config) -> pd.DataFrame:
+    """좋아요+댓글 기준 '평소 대비' 지수(log2_eng)를 추가한다 — 경쟁 계정의 보조 목표 지표.
+
+    조회수 지수와 같은 규칙: 계정별 '이전' 성숙 게시물 N개의 중앙값이 기준선(shift(1) → 자기 자신·미래 제외).
+    build_features 출력(계정·시각 순 정렬, is_mature 포함)에 적용해야 한다."""
+    a = cfg.analysis
+    out = df.copy()
+    out["engagement"] = engagement_values(out)
+    out["_eng_m"] = out["engagement"].where(out["is_mature"])
+    out["eng_baseline"] = _past_rolling_median(out, "_eng_m", a.baseline_window, a.baseline_min_periods)
+    out["eng_index"] = (out["engagement"] + 1.0) / (out["eng_baseline"] + 1.0)
+    out["log2_eng"] = np.log2(out["eng_index"])
+    out = out.drop(columns="_eng_m")
+    out.attrs = dict(df.attrs)
+    log_event(logger, STAGE_FEATURE, "engagement_index", rows=len(out),
+              with_index=int(out["log2_eng"].notna().sum()), window=a.baseline_window)
+    return out

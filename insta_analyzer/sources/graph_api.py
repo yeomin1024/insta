@@ -1,3 +1,4 @@
+# VERSION: v1.2.0 — 2026-11-28 — 경쟁 계정 조회수(view_count) 수집·필드 단계적 대체, 인스타그램 로그인 토큰 조기 안내
 # VERSION: v1.1.2 — 2026-10-15 — 토큰 종류로 API 호스트 자동 선택·실패 시 대체 호스트 재시도, IG 사용자 ID 자동 탐색
 # VERSION: v1.0.0 — 2026-10-15 — 최초 릴리스: Instagram Graph API 수집기(적응형 지표·캐시·재시도)
 """
@@ -9,6 +10,9 @@ Instagram Graph API(공식) 수집기.
 
 설계 원칙
 - 비공식 스크래핑은 하지 않는다(계정 정지 위험·약관 위반). 경쟁 계정은 공식 business_discovery만 사용.
+  business_discovery는 페이스북 로그인 방식(graph.facebook.com, EAA… 토큰)에서만 제공된다.
+  받을 수 있는 것: 공개 프로페셔널 계정 게시물의 조회수(view_count)·좋아요·댓글·캡션·시각·포맷, 계정 팔로워 수.
+  받을 수 없는 것: 도달·저장·공유·팔로우 유입(계정 주인 전용 인사이트), 개인 계정, 연령 제한 계정.
 - 지표 이름/지원 범위는 API 버전에 따라 바뀐다. 그래서 '후보 지표'를 한 번에 요청하고, 실패하면
   지표별로 나눠 요청해 지원되지 않는 지표를 학습(포맷별)·기록한 뒤 이후 요청에서 제외한다.
 - 게시 후 `insights_freeze_days`가 지난 시점에 수집된 인사이트는 확정치로 보고 디스크 캐시를 재사용한다
@@ -59,8 +63,22 @@ API_TO_SCHEMA = {
 MEDIA_FIELDS_FULL = ("id,caption,media_type,media_product_type,timestamp,permalink,like_count,comments_count,"
                      "thumbnail_url,media_url,children{id}")
 MEDIA_FIELDS_BASIC = "id,caption,media_type,media_product_type,timestamp,permalink,like_count,comments_count"
-BD_MEDIA_FIELDS = "id,caption,media_type,media_product_type,timestamp,permalink,like_count,comments_count"
+# business_discovery(다른 계정) 게시물 필드.
+# view_count = 공개 프로페셔널 계정 게시물의 조회수. Meta 문서 기준 유료(광고)+오가닉 합산이며, 페이스북에 교차 게시한
+# 영상은 페이스북 조회수가 합쳐진다 → 리포트에 해석 주의로 표시한다.
+# API가 필드를 거부하면(code 100) 아래 순서로 한 단계씩 줄여 다시 요청하고, 줄인 단계는 이후 계정에도 그대로 쓴다
+# (필드 지원 여부는 계정이 아니라 API 버전/앱 수준이므로 계정마다 실패 호출을 반복하지 않는다).
+BD_MEDIA_FIELDS = ("id,caption,media_type,media_product_type,timestamp,permalink,like_count,comments_count,"
+                   "view_count")
+BD_MEDIA_FIELDS_NO_VIEWS = "id,caption,media_type,media_product_type,timestamp,permalink,like_count,comments_count"
 BD_MEDIA_FIELDS_BASIC = "id,caption,media_type,timestamp,permalink,like_count,comments_count"
+BD_FIELD_LEVELS: tuple[tuple[str, str], ...] = (
+    ("with_views", BD_MEDIA_FIELDS),
+    ("no_views", BD_MEDIA_FIELDS_NO_VIEWS),
+    ("basic", BD_MEDIA_FIELDS_BASIC),
+)
+VIEW_COUNT_NOTE = ("view_count는 유료(광고)+오가닉 조회 합산이며, 페이스북에 교차 게시한 영상은 페이스북 조회수가 합쳐집니다 "
+                   "(Meta 문서). 광고를 돌린 게시물은 실제보다 잘 된 것처럼 보일 수 있습니다.")
 
 
 class GraphAPIError(RuntimeError):
@@ -383,6 +401,8 @@ def _media_to_row(m: dict, account: str, fetched_at: pd.Timestamp) -> dict:
         "children_count": len(children) if children else None,
         "thumbnail_url": m.get("thumbnail_url") or m.get("media_url"),
         "likes": m.get("like_count"), "comments": m.get("comments_count"),
+        # business_discovery의 공개 조회수. 내 계정은 이 필드를 요청하지 않으며 인사이트 views가 덮어쓴다.
+        "views": m.get("view_count"),
         "fetched_at": fetched_at,
     }
 
@@ -485,16 +505,40 @@ def _fetch_online_followers(client: GraphClient, user_id: str, now: pd.Timestamp
     return pd.DataFrame(rows) if rows else None
 
 
+class BusinessDiscoveryUnavailable(ValueError):
+    """이 토큰/앱으로는 다른 계정 조회(business_discovery) 자체가 불가능할 때. 계정별 실패와 달리 즉시 중단한다."""
+
+
+BD_UNAVAILABLE_HINT = ("다른 계정 조회(business_discovery)는 페이스북 로그인 방식 토큰(EAA…, graph.facebook.com)에서만 "
+                       "됩니다. 인스타 계정을 페이스북 페이지에 연결한 뒤 Graph API 탐색기에서 instagram_basic·"
+                       "instagram_manage_insights·pages_show_list·pages_read_engagement 권한으로 토큰을 발급하세요 "
+                       "(README '2) 페이스북 로그인 방식').")
+
+
+def _coverage(s: pd.Series) -> float:
+    return round(float(s.notna().mean()), 3) if len(s) else 0.0
+
+
 def fetch_competitors(client: GraphClient, user_id: str, usernames: Iterable[str],
                       max_posts: int = 100) -> tuple[pd.DataFrame, list[dict]]:
-    """business_discovery로 다른 비즈니스/크리에이터 계정의 공개 지표(좋아요·댓글)를 수집."""
+    """business_discovery로 다른 공개 비즈니스/크리에이터 계정의 공개 지표를 수집.
+
+    수집: 조회수(view_count — API가 지원하면), 좋아요, 댓글, 캡션, 게시 시각, 포맷, 계정 팔로워 수.
+    계정별 실패(개인 계정·존재하지 않는 이름 등)는 경고 후 다음 계정으로 넘어가고,
+    토큰 자체가 business_discovery를 지원하지 않으면 BusinessDiscoveryUnavailable로 즉시 중단한다."""
+    names = [n.strip().lstrip("@") for n in usernames if n and n.strip().lstrip("@")]
+    if client.cfg.host == INSTAGRAM_HOST:
+        log_event(logger, STAGE_API, "business_discovery_unsupported", logging.ERROR, host=client.cfg.host,
+                  accounts=len(names), api_calls=0, next_step=BD_UNAVAILABLE_HINT)
+        raise BusinessDiscoveryUnavailable("인스타그램 로그인 방식 토큰(graph.instagram.com)은 다른 계정 조회를 지원하지 "
+                                           "않습니다. " + BD_UNAVAILABLE_HINT)
     now = pd.Timestamp.now(tz="UTC")
-    frames, accounts = [], []
-    for name in usernames:
-        name = name.strip().lstrip("@")
-        if not name:
-            continue
-        media_fields = BD_MEDIA_FIELDS
+    calls_before = client.calls
+    level = 0  # BD_FIELD_LEVELS 인덱스
+    log_event(logger, STAGE_API, "competitors_start", accounts=len(names), max_posts=max_posts,
+              fields=BD_FIELD_LEVELS[level][0])
+    frames, accounts, failed = [], [], []
+    for name in names:
         items: list[dict] = []
         after: str | None = None
         info: dict = {}
@@ -502,12 +546,23 @@ def fetch_competitors(client: GraphClient, user_id: str, usernames: Iterable[str
             while len(items) < max_posts:
                 cursor = f".after({after})" if after else ""
                 fields = (f"business_discovery.username({name}){{username,followers_count,media_count,"
-                          f"media{cursor}.limit(50){{{media_fields}}}}}")
+                          f"media{cursor}.limit(50){{{BD_FIELD_LEVELS[level][1]}}}}}")
                 try:
                     payload = client.request(user_id, {"fields": fields})
                 except GraphAPIError as e:
-                    if e.invalid_param and media_fields != BD_MEDIA_FIELDS_BASIC:
-                        media_fields = BD_MEDIA_FIELDS_BASIC
+                    if e.invalid_param and "business_discovery" in (e.api_message or ""):
+                        # 'nonexisting field (business_discovery)' — 필드를 줄여도 소용없다(토큰/호스트 문제)
+                        log_event(logger, STAGE_API, "business_discovery_unsupported", logging.ERROR,
+                                  host=client.cfg.host, error=e.api_message[:160], next_step=BD_UNAVAILABLE_HINT)
+                        raise BusinessDiscoveryUnavailable(f"API가 business_discovery를 거부했습니다: "
+                                                           f"{e.api_message[:120]}. " + BD_UNAVAILABLE_HINT) from e
+                    if e.invalid_param and level + 1 < len(BD_FIELD_LEVELS):
+                        log_event(logger, STAGE_API, "bd_fields_fallback", logging.WARNING, username=name,
+                                  from_fields=BD_FIELD_LEVELS[level][0], to_fields=BD_FIELD_LEVELS[level + 1][0],
+                                  error=e.api_message[:160],
+                                  detail="이후 계정도 줄인 필드로 요청합니다(조회수가 빠지면 참여 기준 분석만 가능)")
+                        level += 1
+                        items, after = [], None  # 한 계정 안에서 필드 구성이 섞이지 않게 처음부터 다시
                         continue
                     raise
                 bd = payload.get("business_discovery", {})
@@ -518,13 +573,30 @@ def fetch_competitors(client: GraphClient, user_id: str, usernames: Iterable[str
                 if not after or not media.get("data"):
                     break
         except GraphAPIError as e:
-            log_event(logger, STAGE_API, "competitor_failed", logging.WARNING, username=name, error=e.api_message[:160],
-                      next_step="비즈니스/크리에이터 계정만 조회 가능합니다(개인 계정 불가)")
+            failed.append(name)
+            log_event(logger, STAGE_API, "competitor_failed", logging.WARNING, username=name, code=e.code,
+                      error=e.api_message[:160],
+                      next_step="공개된 비즈니스/크리에이터 계정만 조회됩니다(개인·연령 제한 계정 불가). 사용자 이름 철자도 확인하세요")
             continue
-        rows = [_media_to_row(m, name, now) for m in items[:max_posts]]
-        frames.append(pd.DataFrame(rows))
-        accounts.append({**info, "fetched_at": now.isoformat(), "source": "business_discovery"})
-        log_event(logger, STAGE_API, "competitor_fetched", username=name, posts=len(rows),
-                  followers=info.get("followers_count"))
+        acc_posts = ensure_schema(pd.DataFrame([_media_to_row(m, name, now) for m in items[:max_posts]]))
+        frames.append(acc_posts)
+        views_cov = _coverage(acc_posts["views"])
+        by_fmt = {f: _coverage(g["views"]) for f, g in acc_posts.groupby("format")}
+        accounts.append({**info, "fetched_at": now.isoformat(), "source": "business_discovery",
+                         "media_fields": BD_FIELD_LEVELS[level][0], "views_coverage": views_cov})
+        log_event(logger, STAGE_API, "competitor_fetched", username=name, posts=len(acc_posts),
+                  followers=info.get("followers_count"), fields=BD_FIELD_LEVELS[level][0],
+                  views_coverage=views_cov, views_coverage_by_format=by_fmt,
+                  likes_coverage=_coverage(acc_posts["likes"]),
+                  median_views=float(acc_posts["views"].median()) if views_cov else None)
+        if len(acc_posts) and views_cov == 0:
+            log_event(logger, STAGE_API, "competitor_no_views", logging.WARNING, username=name,
+                      fields=BD_FIELD_LEVELS[level][0],
+                      detail="조회수(view_count)가 없어 이 계정은 참여(좋아요+댓글) 분석에만 포함됩니다")
     posts = ensure_schema(pd.concat(frames, ignore_index=True)) if frames else ensure_schema(pd.DataFrame())
+    log_event(logger, STAGE_API, "competitors_done", accounts=len(accounts), failed=failed, posts=len(posts),
+              views_coverage=_coverage(posts["views"]), fields=BD_FIELD_LEVELS[level][0],
+              api_calls=client.calls - calls_before)
+    if _coverage(posts["views"]) > 0:
+        log_event(logger, STAGE_API, "views_semantics", detail=VIEW_COUNT_NOTE)
     return posts, accounts

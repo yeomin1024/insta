@@ -78,4 +78,4 @@
 
 - [WARNING] 중복 게시물 ID — 지표가 가장 큰 행만 유지했습니다. (1)
 
-_insta_analyzer v1.0.0_
+_insta_analyzer v1.2.0_
